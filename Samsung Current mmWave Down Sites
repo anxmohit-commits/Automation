@@ -1,0 +1,467 @@
+import os
+from datetime import datetime
+import pandas as pd
+import win32com.client
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter  # Fixed column letter crash
+ 
+ 
+def process_alarm_automation():
+    print("=== STARTING AUTOMATION PIPELINE ===")
+ 
+    # 1. Paths aur Configurations
+    dump_path = r"D:\Automation\Samsung Current alarm\Dump"
+    input_path = r"D:\Automation\Samsung Current alarm\Input"
+    final_output_path = r"D:\Automation\Samsung Current alarm\Output"
+ 
+    os.makedirs(dump_path, exist_ok=True)
+    os.makedirs(input_path, exist_ok=True)
+    os.makedirs(final_output_path, exist_ok=True)
+ 
+    current_date = datetime.now().strftime("%d-%m-%Y")
+    dynamic_file_name = f"Samsang Current Alarm_mmWave_{current_date}.xlsx"
+ 
+    # 2. Outlook se file download karne ka logic
+    print("\n[Step 1] Connecting to Outlook and fetching email...")
+    outlook = win32com.client.Dispatch("Outlook.Application").GetNamespace(
+        "MAPI"
+    )
+    folder = outlook.GetDefaultFolder(6).Folders["Required to Work"]
+ 
+    messages = folder.Items
+    messages.Sort("[ReceivedTime]", True)
+ 
+    sender_target = "Bhalinder.Singh@airtel.com"
+    subject_target = "FW: Airtel Project Current Alarms: For mmWave sites"
+    ignored_ext = [".jpg", ".jpeg", ".gif", ".bmp",".png"]
+ 
+    latest_file_path = None
+ 
+    for msg in messages:
+        try:
+            sender = (
+                msg.Sender.GetExchangeUser().PrimarySmtpAddress
+                if msg.SenderEmailType == "EX"
+                else msg.SenderEmailAddress
+            )
+ 
+            if (
+                sender_target.lower() in sender.lower()
+                and subject_target.lower() in msg.Subject.lower()
+            ):
+                if msg.Attachments.Count > 0:
+                    for att in msg.Attachments:
+                        _, ext = os.path.splitext(att.FileName.lower())
+                        if ext not in ignored_ext:
+                            latest_file_path = os.path.join(
+                                dump_path, att.FileName
+                            )
+                            att.SaveAsFile(latest_file_path)
+                            print(f"-> Downloaded in Dump: {att.FileName}")
+                    break
+        except Exception:
+            continue
+ 
+    # 3. Data Processing aur Columns Insertion (ASLI LOGIC)
+    if latest_file_path and os.path.exists(latest_file_path):
+        try:
+            print("\n[Step 2] Processing sheet data...")
+ 
+            df = pd.read_excel(latest_file_path, sheet_name="RAW_mmWave")
+            temp_input_file = os.path.join(input_path, dynamic_file_name)
+            df.to_excel(temp_input_file, index=False, sheet_name="RAW_mmWave")
+ 
+            working_df = pd.read_excel(temp_input_file, sheet_name="RAW_mmWave")
+            working_df.columns = working_df.columns.str.strip()
+ 
+            status_col = (
+                "INC Status"
+                if "INC Status" in working_df.columns
+                else (
+                    "Status"
+                    if "Status" in working_df.columns
+                    else "INC Status"
+                )
+            )
+            if status_col not in working_df.columns:
+                working_df[status_col] = "INC Done"
+ 
+            # --- LOGIC 1: Updated (MS2 Status) ---
+            def apply_ms2_formula(val):
+                if pd.isna(val):
+                    return ""
+                if isinstance(val, (datetime, pd.Timestamp)):
+                    return "MS2 Done"
+                val_str = str(val).strip()
+                if (
+                    "-" in val_str or "/" in val_str
+                ) and "pending" not in val_str.lower():
+                    return "MS2 Done"
+                if "pending" in val_str.lower():
+                    return "MS2 Pending"
+                return ""
+ 
+            if "MS2 Status" in working_df.columns:
+                working_df["Updated (MS2 Status)"] = working_df["MS2 Status"].apply(
+                    apply_ms2_formula
+                )
+            else:
+                working_df["Updated (MS2 Status)"] = ""
+ 
+            # --- LOGIC 2: Aging ---
+            if "Time" in working_df.columns:
+                working_df["Time"] = pd.to_datetime(
+                    working_df["Time"], format="mixed", errors="coerce"
+                )
+                file_date = working_df["Time"].dt.date
+                today_date = datetime.now().date()
+                working_df["Aging"] = (today_date - file_date).apply(
+                    lambda x: x.days if pd.notna(x) else 0
+                )
+            else:
+                working_df["Aging"] = 0
+ 
+            # --- LOGIC 3: Aging Summary ---
+            def apply_aging_summary(aging_val):
+                if pd.isna(aging_val):
+                    return ""
+                try:
+                    val = int(aging_val)
+                    if val < 3:
+                        return "0-2 Days"
+                    elif val < 11:
+                        return "3-10 Days"
+                    elif val < 31:
+                        return "11-30 Days"
+                    else:
+                        return ">30 Days"
+                except:
+                    return ""
+ 
+            working_df["Aging Summary"] = working_df["Aging"].apply(
+                apply_aging_summary
+            )
+ 
+            # --- LOGIC 4: Circle 1 ---
+            if "Circle" in working_df.columns:
+ 
+                def apply_circle_split(circle_val):
+                    if pd.isna(circle_val):
+                        return ""
+                    circle_str = str(circle_val).strip()
+                    if "_" in circle_str:
+                        return circle_str.split("_")[0]
+                    return circle_str
+ 
+                working_df["Circle 1"] = working_df["Circle"].apply(
+                    apply_circle_split
+                )
+            else:
+                working_df["Circle 1"] = "Unknown"
+ 
+            # ----------------------------------------------------
+            # DASHBOARDS GENERATION ( DATA FILTRATION LOGIC)
+            # ----------------------------------------------------
+            print("\n[Step 3] Generating Filtered Dashboards...")
+ 
+            prob_col = (
+                "Specific Problem"
+                if "Specific Problem" in working_df.columns
+                else working_df.columns[0]
+            )
+ 
+            filtered_df = working_df[
+                (
+                    working_df[prob_col].astype(str).str.strip()
+                    == "Protocol Status Alarm ( Communication Fail : NETCONF )"
+                )
+                & (working_df[status_col].astype(str).str.strip() == "INC Done")
+            ]
+ 
+            # MS2 Dashboard Calculations
+            if not filtered_df.empty:
+                ms2_data = (
+                    filtered_df.groupby(["Circle 1", "Updated (MS2 Status)"])
+                    .size()
+                    .unstack(fill_value=0)
+                )
+                for c in ["MS2 Done", "MS2 Pending"]:
+                    if c not in ms2_data.columns:
+                        ms2_data[c] = 0
+                ms2_data = ms2_data[["MS2 Done", "MS2 Pending"]]
+                ms2_data["Total"] = ms2_data.sum(axis=1)
+                ms2_dashboard = ms2_data.reset_index().rename(
+                    columns={"Circle 1": "Circle"}
+                )
+               
+                grand_total_ms2 = {
+                    "Circle": "Total",
+                    "MS2 Done": ms2_dashboard["MS2 Done"].sum(),
+                    "MS2 Pending": ms2_dashboard["MS2 Pending"].sum(),
+                    "Total": ms2_dashboard["Total"].sum(),
+                }
+                ms2_dashboard = pd.concat(
+                    [ms2_dashboard, pd.DataFrame([grand_total_ms2])],
+                    ignore_index=True,
+                )
+            else:
+                ms2_dashboard = pd.DataFrame(
+                    columns=["Circle", "MS2 Done", "MS2 Pending", "Total"]
+                )
+ 
+            # Aging Dashboard Calculations
+            if not filtered_df.empty:
+                aging_data = (
+                    filtered_df.groupby(["Circle 1", "Aging Summary"])
+                    .size()
+                    .unstack(fill_value=0)
+                )
+                slabs = ["0-2 Days", "3-10 Days", "11-30 Days", ">30 Days"]
+                for s in slabs:
+                    if s not in aging_data.columns:
+                        aging_data[s] = 0
+                aging_data = aging_data[slabs]
+                aging_data["Total"] = aging_data.sum(axis=1)
+                aging_dashboard = aging_data.reset_index().rename(
+                    columns={"Circle 1": "Circle"}
+                )
+               
+                grand_total_aging = {"Circle": "Total"}
+                for s in slabs:
+                    grand_total_aging[s] = aging_dashboard[s].sum()
+                grand_total_aging["Total"] = aging_dashboard["Total"].sum()
+ 
+                aging_dashboard = pd.concat(
+                    [aging_dashboard, pd.DataFrame([grand_total_aging])],
+                    ignore_index=True,
+                )
+            else:
+                aging_dashboard = pd.DataFrame(
+                    columns=[
+                        "Circle",
+                        "0-2 Days",
+                        "3-10 Days",
+                        "11-30 Days",
+                        ">30 Days",
+                        "Total",
+                    ]
+                )
+ 
+ 
+            # --- SORTING LOGIC ADDED HERE ---
+            if not ms2_dashboard.empty:
+                total_row_ms2 = ms2_dashboard[ms2_dashboard['Circle'] == 'Total']
+                data_rows_ms2 = ms2_dashboard[ms2_dashboard['Circle'] != 'Total']
+                ms2_dashboard = pd.concat([data_rows_ms2.sort_values(by='Total', ascending=False), total_row_ms2], ignore_index=True)
+ 
+            if not aging_dashboard.empty:
+                total_row_aging = aging_dashboard[aging_dashboard['Circle'] == 'Total']
+                data_rows_aging = aging_dashboard[aging_dashboard['Circle'] != 'Total']
+                aging_dashboard = pd.concat([data_rows_aging.sort_values(by='Total', ascending=False), total_row_aging], ignore_index=True)
+            # --------------------------------
+ 
+            # ----------------------------------------------------
+            # WRITING AND ADVANCED EXCEL STYLING (FIXED CRASHES)
+            # ----------------------------------------------------
+            final_file_save_path = os.path.join(
+                final_output_path, dynamic_file_name
+            )
+            with pd.ExcelWriter(final_file_save_path, engine="openpyxl") as writer:
+                # Empty temporary tables for structures to block overrides
+                pd.DataFrame().to_excel(writer, sheet_name="MS2 Status - Dashboard", index=False)
+                pd.DataFrame().to_excel(writer, sheet_name="Aging of down alarm - Dashboad", index=False)
+                working_df.to_excel(writer, sheet_name="vCU alarms", index=False)
+ 
+ 
+ 
+                workbook = writer.book
+                white_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+                black_font = Font(name="Calibri", size=11, bold=False, color="000000")
+                center_align = Alignment(horizontal="center", vertical="center")
+                left_align = Alignment(horizontal="left", vertical="center")
+                thin_side = Side(border_style="thin", color="000000")
+                thin_border = Border(
+                    left=thin_side, right=thin_side, top=thin_side, bottom=thin_side
+                )
+ 
+                # --- 1. MS2 STATUS DASHBOARD FORMATTING ---
+                ws1 = workbook["MS2 Status - Dashboard"]
+                ws1.views.sheetView[0].showGridLines = True
+               
+                ws1.merge_cells("A1:D1")
+                ws1["A1"] = "MS2 Status"
+                maroon_fill = PatternFill(
+                    start_color="C00000", end_color="C00000", fill_type="solid"
+                )
+ 
+                # Sub headers manual entry to bypass pandas styling blocks
+                ms2_cols = ["Circle", "MS2 Done", "MS2 Pending", "Total"]
+                for col_num, col_name in enumerate(ms2_cols, 1):
+                    ws1.cell(row=2, column=col_num, value=col_name)
+ 
+                # Row 1 and Row 2 Maroon fill
+                for r in [1, 2]:
+                    for c in range(1, 5):
+                        cell = ws1.cell(row=r, column=c)
+                        cell.fill = maroon_fill
+                        cell.font = white_font
+                        cell.alignment = center_align
+                        cell.border = thin_border
+ 
+                # Populate exact dynamic data rows
+                for r_idx, row_data in enumerate(ms2_dashboard.values, 3):
+                    is_total = (row_data[0] == "Total")
+                    for c_idx, val in enumerate(row_data, 1):
+                        cell = ws1.cell(row=r_idx, column=c_idx, value=val)
+                        cell.border = thin_border
+                        if is_total:
+                            cell.fill = maroon_fill
+                            cell.font = white_font
+                            cell.alignment = center_align
+                        else:
+                            cell.font = black_font
+                            cell.alignment = center_align if c_idx > 1 else left_align
+ 
+                # Safe Column Autofit using get_column_letter (Avoided 'MergedCell' crash)
+                for col in range(1, 5):
+                    max_len = 0
+                    for row in range(1, ws1.max_row + 1):
+                        val = ws1.cell(row=row, column=col).value
+                        if val:
+                            max_len = max(max_len, len(str(val)))
+                    col_letter = get_column_letter(col)
+                    ws1.column_dimensions[col_letter].width = max(max_len + 4, 15)
+ 
+ 
+                # --- 2. AGING DASHBOARD FORMATTING (EXACT IMAGE COPIED SPECS) ---
+                ws2 = workbook["Aging of down alarm - Dashboad"]
+                ws2.views.sheetView[0].showGridLines = True
+               
+                ws2.merge_cells("A1:F1")
+                ws2["A1"] = "Aging of down alarm"
+               
+                # Image exact color code: Rust Brown
+                rust_fill = PatternFill(
+                    start_color="843C0C", end_color="843C0C", fill_type="solid"
+                )
+ 
+                # Sub headers entry
+                aging_cols = ["Circle", "0-2 Days", "3-10 Days", "11-30 Days", ">30 Days", "Total"]
+                for col_num, col_name in enumerate(aging_cols, 1):
+                    ws2.cell(row=2, column=col_num, value=col_name)
+ 
+                # Row 1 and Row 2 Rust fill
+                for r in [1, 2]:
+                    for c in range(1, 7):
+                        cell = ws2.cell(row=r, column=c)
+                        cell.fill = rust_fill
+                        cell.font = white_font
+                        cell.alignment = center_align
+                        cell.border = thin_border
+ 
+                # Populate data rows accurately
+                for r_idx, row_data in enumerate(aging_dashboard.values, 3):
+                    is_total = (row_data[0] == "Total")
+                    for c_idx, val in enumerate(row_data, 1):
+                        cell = ws2.cell(row=r_idx, column=c_idx, value=val)
+                        cell.border = thin_border
+                        if is_total:
+                            cell.fill = rust_fill
+                            cell.font = white_font
+                            cell.alignment = center_align
+                        else:
+                            cell.font = black_font
+                            cell.alignment = center_align if c_idx > 1 else left_align
+                # full path difine the define the frmane of structure of the malt dat(producton )
+                # Safe Column Autofit using get_column_letter (Avoided 'MergedCell' crash)
+                for col in range(1, 7):
+                    max_len = 0
+                    for row in range(1, ws2.max_row + 1):
+                        val = ws2.cell(row=row, column=col).value
+                        if val:
+                            max_len = max(max_len, len(str(val)))
+                    col_letter = get_column_letter(col)
+                    ws2.column_dimensions[col_letter].width = max(max_len + 4, 15)
+ 
+            print(f"-> SUCCESS: Clean run without any syntax or openpyxl crashes!")
+            print(f"-> Final file saved at: {final_file_save_path}")
+ 
+        except Exception as e:
+            print(f"CRITICAL ERROR while processing data: {e}")
+    else:
+        print("\nERROR: Processing ke liye koi matching file nahi mili.")
+# ==========================================
+    # 🚀 AUTOMATED OUTLOOK EMAIL (HTML TABLE METHOD)
+    # ==========================================
+    print("📧 Generating automated professional outlook dashboard email body...")
+   
+    # 1. Email Config
+    email_df = pd.read_excel(r"D:\Automation\Samsung Current alarm\Email_List.xlsx")
+    to_list = "; ".join(email_df['To'].dropna().astype(str).tolist())
+    cc_list = "; ".join(email_df['CC'].dropna().astype(str).tolist())
+ 
+    # 2. HTML Table Generator Function
+    def get_html_table(df):
+        html = '<table style="border-collapse: collapse; font-family: Calibri, sans-serif; font-size: 11pt; text-align: center; width: auto;">'
+        # Headers
+        html += '<tr style="background-color: #800000; color: #ffffff;">'
+        for col in df.columns:
+            html += f'<th style="border: 1px solid #000; padding: 5px;">{col}</th>'
+        html += '</tr>'
+        # Data Rows
+        for _, row in df.iterrows():
+            html += '<tr>'
+            for val in row:
+                html += f'<td style="border: 1px solid #000; padding: 5px;">{val}</td>'
+            html += '</tr>'
+        html += '</table>'
+        return html
+ 
+    # 3. Tables generate (ms2_dashboard aur aging_dashboard variables use )
+    dash1_html = get_html_table(ms2_dashboard)
+    dash2_html = get_html_table(aging_dashboard)
+ 
+    # 4. Outlook Setup
+    outlook = win32com.client.Dispatch("Outlook.Application")
+    mail = outlook.CreateItem(0)
+    mail.SentOnBehalfOfName = "IN_D_Engineering_NIfi_Reports@airtel.com"
+    mail.To = to_list
+    mail.CC = cc_list
+    mail.Subject = f"Samsung Current mmWave Down Sites status - {datetime.now().strftime('%d-%B-%Y')}"
+ 
+    # 5. HTML Body (Aptos font & Bold Red Note)
+    # 5. HTML Body (Updated for tight alignment)
+    mail.HTMLBody = f"""
+    <html>
+    <body style="font-family: 'Aptos', sans-serif; font-size: 13pt; color: #1F497D;">
+        <p>Dear All,</p>
+        <p>Please Find the Attachment of Samsung Current mmWave Alarm sites. These sites are not connected. Pls get these resolved on priority.</p>
+        <p><span style="color: red; font-weight: bold;">Note:- This is an auto-generated mail.</span></p>
+        <br>
+       
+        <table style="border: none; border-collapse: collapse;">
+            <tr>
+                <td style="vertical-align: top; padding-right: 30px;">
+                    <p style="font-weight: bold; color: #000000; margin-bottom: 5px;">1) MS2 Status - Dashboard</p>
+                    {dash1_html}
+                </td>
+                <td style="vertical-align: top;">
+                    <p style="font-weight: bold; color: #000000; margin-bottom: 5px;">2) Aging of down alarm - Dashboard</p>
+                    {dash2_html}
+                </td>
+            </tr>
+        </table>
+       
+        <br>
+        <p>Regards,<br><b>Central FSO Automation Team</b></p>
+    </body>
+    </html>
+    """
+ 
+    # 6. Attachment aur Send
+    mail.Attachments.Add(final_file_save_path)
+    mail.Send() # Direct .Display() use
+    print("🚀 Task Completed! Mail sent successfully via HTML method.")
+ 
+if __name__ == "__main__":
+    process_alarm_automation()
