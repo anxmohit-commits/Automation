@@ -1,0 +1,416 @@
+import pandas as pd
+import os
+import glob
+
+# ==========================================
+# PATHS
+# ==========================================
+folder_path = r"D:\Automation\One_Outage\Output\olympiad Backup\SDB Dump"
+cluster_report_folder = r"D:\Automation\One_Outage\Output\olympiad Backup\Worst Cell\Worst Cell Backup"
+
+# ==========================================
+# OUTPUT DATA
+# ==========================================
+final_data = []
+
+# ==========================================
+# UNIQUE COUNT FUNCTION
+# ==========================================
+def valid_count(series):
+
+    series = (
+        series.dropna()
+        .astype(str)
+        .str.strip()
+    )
+
+    series = series[
+        (series != "") &
+        (series.str.lower() != "nan")
+    ]
+
+    return series.nunique()
+
+# ==========================================
+# PROCESS ALL CSV FILES
+# ==========================================
+for file in os.listdir(folder_path):
+
+    if file.lower().endswith(".csv"):
+
+        file_path = os.path.join(folder_path, file)
+
+        print(f"Processing : {file}")
+
+        df = pd.read_csv(
+            file_path,
+            dtype=str,
+            low_memory=False
+        )
+
+        # ==========================================
+        # FILTERS
+        # ==========================================
+        df = df[
+            df["MS1_MS2"]
+            .fillna("")
+            .str.strip()
+            .eq("MS2")
+        ]
+
+        df = df[
+            ~df["RBS_TYPE"]
+            .fillna("")
+            .isin(["AOR", "ISC", "OSC"])
+        ]
+
+        # ==========================================
+        # JH -> BH
+        # ==========================================
+        df["CIRCLE"] = (
+            df["CIRCLE"]
+            .fillna("")
+            .str.strip()
+            .replace({
+                "JH": "BH"
+            })
+        )
+
+        # ==========================================
+        # CIRCLE + CLUSTER WISE
+        # ==========================================
+        grouped = df.groupby(
+            ["CIRCLE", "CLUSTER_NAME"],
+            dropna=False
+        )
+
+        for (circle, cluster), df_cluster in grouped:
+
+            count_2g = valid_count(
+                df_cluster["CELL_ID_2G"]
+            )
+
+            count_4g = valid_count(
+                df_cluster["CELL_ID_4G"]
+            )
+
+            count_5g = valid_count(
+                df_cluster["Cell_Name_5G"]
+            )
+
+            total_count = (
+                count_2g +
+                count_4g +
+                count_5g
+            )
+
+            final_data.append([
+                circle,
+                cluster,
+                total_count
+            ])
+
+# ==========================================
+# RESULT DF
+# ==========================================
+result_df = pd.DataFrame(
+    final_data,
+    columns=[
+        "Circle",
+        "CLUSTER_NAME",
+        "Total Cell Count"
+    ]
+)
+
+result_df["CLUSTER_NAME"] = (
+    result_df["CLUSTER_NAME"]
+    .fillna("")
+    .astype(str)
+    .str.strip()
+    .str.lower()
+)
+
+
+# ADD ONLY THIS
+result_df["Total Cell Count"] = result_df.groupby(
+    ["Circle", "CLUSTER_NAME"]
+)["Total Cell Count"].transform("sum")
+
+result_df = result_df.drop_duplicates(
+    subset=["Circle", "CLUSTER_NAME"],
+    keep="first"
+)
+
+# ==========================================
+# LATEST CLUSTER REPORT FILE
+# ==========================================
+files = glob.glob(
+    os.path.join(cluster_report_folder, "*.*")
+)
+
+if not files:
+    raise Exception(
+        f"❌ No file found in {cluster_report_folder}"
+    )
+
+latest_file = max(
+    files,
+    key=os.path.getmtime
+)
+
+print(
+    f"✅ Latest Cluster Report : "
+    f"{os.path.basename(latest_file)}"
+)
+
+# ==========================================
+# EXTRACT DATE FROM FILE NAME
+# ==========================================
+
+# ==========================================
+# EXTRACT DATE FROM FILE NAME
+# ==========================================
+
+import re
+from datetime import datetime
+
+latest_filename = os.path.basename(latest_file)
+
+# Example:
+# Worst Cells (Outage greater than 24hrs in MTD) - 21072026.xlsx
+
+date_match = re.search(r'(\d{8})', latest_filename)
+
+if date_match:
+
+    file_date_ddmmyyyy = date_match.group(1)
+
+    # Date column pahle jaisi
+    file_date = datetime.strptime(
+        file_date_ddmmyyyy,
+        "%d%m%Y"
+    ).strftime("%d-%b-%Y")
+
+else:
+
+    file_date_ddmmyyyy = "No_Date"
+    file_date = "No_Date"
+# ==========================================
+# READ LATEST FILE
+# ==========================================
+if latest_file.lower().endswith(".csv"):
+
+    lookup_df = pd.read_csv(
+        latest_file,
+        dtype=str,
+        low_memory=False
+    )
+
+else:
+
+    lookup_df = pd.read_excel(
+        latest_file,
+        dtype=str
+    )
+
+lookup_df.columns = (
+    lookup_df.columns
+    .str.strip()
+)
+
+# ==========================================
+# CLEAN DATA
+# ==========================================
+lookup_df["Cluster_Name"] = (
+    lookup_df["Cluster_Name"]
+    .fillna("")
+    .astype(str)
+    .str.strip()
+)
+
+lookup_df["Correct_Cluster_Name"] = (
+    lookup_df["Correct_Cluster_Name"]
+    .fillna("")
+    .astype(str)
+    .str.strip()
+)
+
+lookup_df = lookup_df[
+    lookup_df["Cluster_Name"] != ""
+]
+
+# ==========================================
+# CLUSTER_NAME -> Correct_Cluster_Name
+# ==========================================
+cluster_lookup_df = (
+    lookup_df[
+        ["Cluster_Name", "Correct_Cluster_Name"]
+    ]
+    .drop_duplicates(
+        subset=["Cluster_Name"]
+    )
+)
+
+cluster_lookup_dict = dict(
+    zip(
+        cluster_lookup_df["Cluster_Name"],
+        cluster_lookup_df["Correct_Cluster_Name"]
+    )
+)
+
+# Create Cluster column
+result_df["Cluster"] = (
+    result_df["CLUSTER_NAME"]
+    .map(cluster_lookup_dict)
+)
+
+
+# ==========================================
+# CLUSTER NAME CORRECTION LOOKUP
+# ==========================================
+cluster_correction_file = (
+    r"D:\Automation\One_Outage\Output\olympiad Backup\Cluster Name Correction.xlsx"
+)
+
+cluster_correction_df = pd.read_excel(
+    cluster_correction_file,
+    dtype=str
+)
+
+cluster_correction_df.columns = (
+    cluster_correction_df.columns.str.strip()
+)
+
+cluster_correction_df["CL2"] = (
+    cluster_correction_df["CL2"]
+    .fillna("")
+    .astype(str)
+    .str.strip()
+)
+
+cluster_correction_df["CL3"] = (
+    cluster_correction_df["CL3"]
+    .fillna("")
+    .astype(str)
+    .str.strip()
+)
+
+cluster_correction_dict = dict(
+    zip(
+        cluster_correction_df["CL2"],
+        cluster_correction_df["CL3"]
+    )
+)
+
+result_df["Correct_Cluster_Name"] = (
+    result_df["Cluster"]
+    .fillna("")
+    .astype(str)
+    .str.strip()
+    .map(cluster_correction_dict)
+)
+
+result_df["Date"] = file_date
+# ==========================================
+# PIVOT LOGIC
+# ==========================================
+pivot_count_df = (
+    lookup_df.groupby("Cluster_Name")
+    .size()
+    .reset_index(name=">24 cells")
+)
+
+pivot_dict = dict(
+    zip(
+        pivot_count_df["Cluster_Name"],
+        pivot_count_df[">24 cells"]
+    )
+)
+
+result_df[">24 cells"] = (
+    result_df["CLUSTER_NAME"]
+    .map(pivot_dict)
+    .fillna(0)
+    .astype(int)
+)
+
+# ==========================================
+# %
+# ==========================================
+result_df["%"] = (
+    result_df[">24 cells"]
+    / result_df["Total Cell Count"]
+) * 100
+
+result_df["%"] = result_df["%"].round(2)
+
+
+# ==========================================
+# MERGE SAME CLUSTER
+# ==========================================
+result_df = (
+    result_df.groupby(
+        ["Cluster"],
+        as_index=False
+    )
+    .agg({
+        "Circle": "first",
+        "CLUSTER_NAME": lambda x: "/".join(
+            x.dropna().astype(str).unique()
+        ),
+        "Total Cell Count": "sum",
+        "Correct_Cluster_Name": "first",
+        "Date": "first",
+        ">24 cells": "sum"
+    })
+)
+
+# Recalculate %
+result_df["%"] = (
+    result_df[">24 cells"]
+    / result_df["Total Cell Count"]
+    * 100
+).round(2)
+
+# ==========================================
+# COLUMN ORDER
+# ==========================================
+result_df = result_df[
+    [
+        "Circle",
+        "CLUSTER_NAME",
+        "Total Cell Count",
+        "Cluster",
+        "Correct_Cluster_Name",
+        "Date",
+        ">24 cells",
+        "%"
+    ]
+]
+
+result_df["Date"] = file_date
+# ==========================================
+# SORT
+# ==========================================
+result_df = result_df.sort_values(
+    ["Circle", "CLUSTER_NAME"]
+)
+
+# ==========================================
+# SAVE EXCEL
+# ==========================================
+output_path = rf"D:\Automation\One_Outage\Output\olympiad Backup\Worst Cell\Dashboard\Worst Cells_NWO_{file_date_ddmmyyyy}.xlsx"
+
+with pd.ExcelWriter(
+    output_path,
+    engine="openpyxl"
+) as writer:
+
+    result_df.to_excel(
+        writer,
+        sheet_name="Cluster_Count",
+        index=False
+    )
+
+print(f"\n✅ Output Saved : {output_path}")
+print(f"✅ Total Records : {len(result_df)}")
